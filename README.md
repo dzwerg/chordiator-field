@@ -1,3 +1,5 @@
+![CHORDIATOR FIELD](assets/banner.png)
+
 # CHORDIATOR FIELD v1.0
 
 Chord, arpeggio and strumming sequencer for the Teenage Engineering OP-1 Field using [open-field](https://github.com/LaP0573/open-field). Based on development version 2.7 GREEN NOTES. Firmware profile: OP-1 Field 1.7.3. Pack name `chordiator`, internal version 19, level 5.
