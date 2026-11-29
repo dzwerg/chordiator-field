@@ -1,0 +1,40 @@
+{
+  "name": "chordiator",
+  "version": 19,
+  "interface": 1,
+  "build": "build_chordiator",
+  "sources": [
+    "examples/chordiator/chordiator.cpp",
+    "examples/chordiator/chordiator_card.s"
+  ],
+  "works_with": [],
+  "serves": [],
+  "exports": [],
+  "pictures": [],
+  "card": {
+    "level": 5,
+    "frame": "chordiator_frame",
+    "pick": null,
+    "pictures": false,
+    "input": "chordiator_input",
+    "folders": [],
+    "asks": [
+      {
+        "kind": "sequencer",
+        "name": "chordiator",
+        "synth_only": true,
+        "all_midi": true,
+        "shown": "chordiator_shown",
+        "tick": "chordiator_tick",
+        "key": "chordiator_key",
+        "run": "chordiator_run",
+        "octave": null,
+        "playing": "chordiator_playing"
+      }
+    ]
+  },
+  "marks": [],
+  "named": true,
+  "sum": true,
+  "path": null
+}
