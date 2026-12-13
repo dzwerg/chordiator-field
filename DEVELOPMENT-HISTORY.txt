@@ -1,3 +1,9 @@
+v1.1 (development build, pack version 20)
+- Nine jazz patterns, local time signatures and FREE.
+- SHIFT + white displays/selects meter; SHIFT + yellow sets multi-strum pause.
+- Independent STRUM note gates and faithful sweep/pause timing.
+- Native regression tests pass. Blackfin build and OP-1 Field validation pending.
+
 HISTORICAL DEVELOPMENT NOTES (not current release instructions).
 Current controls and build instructions: README.md.
 
@@ -280,3 +286,5 @@ text, centered inside the bar. Normal-size labels are preferred, smaller
 labels used when needed; labels are omitted if they cannot fit. Synthetic
 idle preview has no note names. Five-lane minimum, pitch order, geometry,
 playhead and playback behavior remain unchanged.
+
+1.2: STRUM timing fix; no bar/gate padding, minimum hand pause, continuous stroke grid. Host regressions passed.

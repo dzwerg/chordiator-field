@@ -10,7 +10,7 @@ try {
     if (Test-Path $card) { Remove-Item $card }
     python -I tools/pack_build.py card --recipe examples/chordiator/recipe.json --out $card
     if ($LASTEXITCODE -ne 0) { throw 'Card generation failed' }
-    $out = Join-Path $root 'out/chordiator-v1.0.pack'
+    $out = Join-Path $root 'out/chordiator-v1.2.pack'
     New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
     if (Test-Path $out) { Remove-Item -LiteralPath $out -Force }
     python -I tools/pack_build.py build3 --recipe examples/chordiator/recipe.json --profile profiles/op1f-1.7.3.json --out $out

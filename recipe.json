@@ -1,6 +1,6 @@
 {
   "name": "chordiator",
-  "version": 19,
+  "version": 21,
   "interface": 1,
   "build": "build_chordiator",
   "sources": [

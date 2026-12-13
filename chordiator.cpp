@@ -1,7 +1,7 @@
 #include "build_r6e_card.h"
 #include "chords.h"
 extern "C" const Op1fCard op1f_card_chordiator OP1F_NAMED("op1f_card_chordiator");
-static const char* const modes[]={"CHORD","UP","DOWN","UP/DOWN","DOWN/UP","UP/DOWN 2","DOWN/UP 2","RANDOM","SHUFFLE","OUTSIDE IN","INSIDE OUT","STRUM","STRUM","ROLL UP","ROLL DOWN","ALTERNATE","PICK ASC","PICK DESC","TRAVIS","CLASSICAL","ALT BASS","PINCH","PICK RANDOM","STRUM","BASS + CHORD","WALTZ","POLKA","TREMOLO","OCTAVE UP","OCTAVE DOWN","AS PLAYED","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM"};
+static const char* const modes[]={"CHORD","UP","DOWN","UP/DOWN","DOWN/UP","UP/DOWN 2","DOWN/UP 2","RANDOM","SHUFFLE","OUTSIDE IN","INSIDE OUT","STRUM","STRUM","ROLL UP","ROLL DOWN","ALTERNATE","PICK ASC","PICK DESC","TRAVIS","CLASSICAL","ALT BASS","PINCH","PICK RANDOM","STRUM","BASS + CHORD","WALTZ","POLKA","TREMOLO","OCTAVE UP","OCTAVE DOWN","AS PLAYED","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","STRUM","JAZZ SWING","JAZZ COMP","JAZZ WALK","JAZZ WALTZ","JAZZ BEBOP","JAZZ BOSSA","JAZZ LATIN","JAZZ BROKEN","JAZZ RANDOM"};
 static const unsigned mode_count=sizeof(modes)/sizeof(modes[0]);
 // U = low to high, D = high to low (same convention as previous STRUM UP/DOWN).
 static const char* strum_pattern(unsigned md){switch(md){case 11:return "U";case 12:return "D";case 23:return "UD";case 31:return "DU";case 32:return "UUD";case 33:return "UDD";case 34:return "DDU";case 35:return "DUU";case 36:return "UUDD";case 37:return "DDUU";case 38:return "UUDUD";case 39:return "DDUDU";case 40:return "UUDDD";case 41:return "DUDD";default:return 0;}}
@@ -11,6 +11,13 @@ static bool is_strum(unsigned md){return strum_pattern(md)!=0;}
 struct Rate {const char* name; unsigned units;};
 static const Rate rates[]={{"1/1",384},{"1/2",192},{"1/2T",128},{"1/2D",288},{"1/4",96},{"1/4T",64},{"1/4D",144},{"1/8",48},{"1/8T",32},{"1/8D",72},{"1/16",24},{"1/16T",16},{"1/16D",36},{"1/32",12},{"1/32T",8},{"1/32D",18},{"1/64",6},{"1/64T",4},{"1/64D",9}};
 static volatile int type=0,mode=0,rate=10,bpm=0,gate=80,voicing=0;
+struct Meter {const char* name; unsigned beats,unit;};
+// unit is the denominator's note duration in 96 PPQN ticks.
+static const Meter meters[]={{"FREE",0,0},{"2/4",2,96},{"3/4",3,96},{"4/4",4,96},{"5/4",5,96},{"6/4",6,96},{"7/4",7,96},{"2/8",2,48},{"3/8",3,48},{"5/8",5,48},{"6/8",6,48},{"7/8",7,48},{"9/8",9,48},{"11/8",11,48},{"12/8",12,48}};
+static const unsigned meter_count=sizeof(meters)/sizeof(meters[0]);
+static volatile int meter=0,multi_pause=30;
+static unsigned cycle_meter,cycle_bar_us,cycle_pause,stroke_stride;
+static bool is_jazz(unsigned md){return md>=42&&md<mode_count;}
 static const char* const voicing_names[]={"ORIGINAL","4 VOICES","5 VOICES","6 VOICES","ROOTLESS","ROOTLESS 4","ROOTLESS 5","ROOTLESS 6","CLOSE","OPEN","DROP 2","DROP 3","INV 1","INV 2","INV 3","OCTAVE BASS","SHELL","ROOTLESS SHELL"};
 static unsigned last_voicing;
 static volatile unsigned arp_mode; static unsigned last_arp;
@@ -18,7 +25,7 @@ static volatile int swing=0,humanize=0,strum_delay=12,octave_range=1,accent=0,ve
 static unsigned cycle_swing,cycle_human,cycle_strum,cycle_range=1,cycle_accent,cycle_velocity_setting,last_range=1;
 static volatile unsigned playback_once=0; // REPEAT default
 static unsigned swing_phase,menu_open,menu_index,menu_edit,menu_top;
-static const unsigned pitch_max=28, step_max=140;
+static const unsigned pitch_max=28, step_max=192;
 static bool is_rootless(unsigned vc){return (vc>=4&&vc<=7)||vc==17;}
 static volatile unsigned visible, running, active, last_root=62, last_type=0;
 static unsigned stood;
@@ -195,6 +202,41 @@ static unsigned build_arp(const unsigned char* src,unsigned count,unsigned md,un
  return n;
 }
 static void make_pitches(unsigned r,unsigned t,unsigned md,unsigned vc){pitch_count=last_arp?build_arp(last_notes,last_count,md,vc,pitches,cycle_range):build_pitches(r,t,md,vc,pitches,cycle_range);}
+// All scheduling arithmetic stays in 32-bit integers; no target division helpers.
+static unsigned remainder(unsigned a,unsigned b){return a-divide(a,b)*b;}
+static unsigned max_u(unsigned a,unsigned b){return a>b?a:b;}
+static unsigned bar_round(unsigned time,unsigned bar){return bar?divide(time+bar-1,bar)*bar:time;}
+static unsigned effective_meter(unsigned md,unsigned selected){return selected?selected:(md==45?2:3);}
+// Simple chord-tone jazz patterns. The selected note value is the grid;
+// beat/eighth patterns are sampled on that grid.
+static unsigned jazz_mask(unsigned md,unsigned slot,unsigned units,unsigned n,unsigned mt,bool live_random){
+ if(!n)return 0;
+ unsigned all=(1u<<n)-1,upper=all&~1u;if(!upper)upper=1;
+ unsigned at=slot*units,prev=slot?(slot-1)*units:0;
+ unsigned beat_unit=meters[mt].unit;
+ // Compound 6/8,9/8,12/8 group three eighths to a main beat.
+ if(beat_unit==48&&(meters[mt].beats==6||meters[mt].beats==9||meters[mt].beats==12))beat_unit=144;
+ unsigned beat=divide(at,beat_unit),eighth=divide(at,48);
+ bool newbeat=!slot||beat!=divide(prev,beat_unit),neweight=!slot||eighth!=divide(prev,48);
+ unsigned phase=eighth&7u,idx=remainder(slot,n);
+ switch(md){
+ case 42:return 1u<<idx; // swung grid, chord-tone line
+ case 43:return neweight&&(phase==0||phase==3||phase==6)?all:0; // comp
+ case 44:return newbeat?1u<<remainder(beat,n):0; // walking chord tones
+ case 45:return newbeat?(beat==0?1u:upper):0; // bass, then chords on beats
+ case 46:return (slot&7u)==3u?0:1u<<remainder(slot+(slot>>1),n); // bebop-like syncopation
+ case 47:if(newbeat&&(beat&1u)==0)return 1u;return neweight&&(phase==1||phase==3||phase==4||phase==6||phase==7)?upper:0;
+ case 48:return neweight&&(phase==0||phase==3||phase==6||phase==7)?(phase==0?1u:upper):0;
+ case 49:return (slot&3u)==3u?0:1u<<((slot&1u)?n-1-(idx>>1):idx>>1);
+ case 50:if(!slot)return upper;if(live_random){unsigned pick=random_index(5);return pick==0?0:pick==1?upper:1u<<random_index(n);}return (slot&3u)==3u?0:1u<<idx;
+ default:return 0;
+ }
+}
+static unsigned strum_spacing(unsigned delay,unsigned tick){return max_u(delay,tick);}
+static unsigned strum_stride(unsigned interval,unsigned span,unsigned pause,unsigned tick){
+ // One whole stroke occupies one rhythmic slot. Pause is a minimum gap.
+ return max_u(interval,span+max_u(pause,tick?tick:1));
+}
 static void apply_rhythm(unsigned md,unsigned phase){
  // Delays alternate grid steps across riff boundaries, without changing tempo.
  if(is_strum(md)){
@@ -202,19 +244,30 @@ static void apply_rhythm(unsigned md,unsigned phase){
    // Swing/humanize the whole stroke, not individual strings. Keep it inside its grid slot.
    for(unsigned k=0;k<stroke_count(md);++k){unsigned first=k*pitch_count,last=first+pitch_count-1;unsigned d=((k+phase)&1)?divide(interval_us*cycle_swing,100):0;
      if(k&&cycle_human)d+=random_index(1+divide(divide(interval_us,8)*cycle_human,100));
-     unsigned room=(k+1)*interval_us-1-steps[last].offset;if(d>room)d=room;
+     unsigned gap=max_u(cycle_pause,tick_us?tick_us:1);
+     unsigned room=(k+1)*stroke_stride-1-steps[last].offset;
+     if(room>gap)room-=gap;else room=0;if(d>room)d=room;
      for(unsigned i=first;i<=last;++i)steps[i].offset+=d;
-   }return;
+   }
+   // Note expiry is independent of the riff boundary; no bar padding.
+   return;
  }
- for(unsigned i=0;i<step_count;++i){unsigned d=((i+phase)&1)?divide(interval_us*cycle_swing,100):0;if(i&&cycle_human)d+=random_index(1+divide(divide(interval_us,8)*cycle_human,100));steps[i].offset+=d;}
+ for(unsigned i=0;i<step_count;++i){unsigned grid=is_jazz(md)?divide(steps[i].offset,interval_us):i;unsigned sw=cycle_swing;if((md==42||md==46)&&!sw)sw=33;unsigned d=((grid+phase)&1)?divide(interval_us*sw,100):0;if(i&&cycle_human)d+=random_index(1+divide(divide(interval_us,8)*cycle_human,100));if(is_jazz(md)&&d>=cycle_us-steps[i].offset)d=cycle_us-steps[i].offset-1;steps[i].offset+=d;}
+ if(!is_jazz(md)&&cycle_bar_us){unsigned end=step_count?steps[step_count-1].offset+gate_us:cycle_us;cycle_us=bar_round(max_u(cycle_us,end),cycle_bar_us);}
 }
 static void make_cycle(unsigned r,unsigned v,unsigned md,unsigned t,unsigned rt,unsigned tempo,unsigned g,unsigned vc=0,bool defer_rhythm=false){
  last_voicing=vc;cycle_swing=swing;cycle_human=humanize;cycle_strum=strum_delay;cycle_range=octave_range;last_range=cycle_range;cycle_accent=accent;cycle_velocity_setting=velocity_setting;cycle_vel=cycle_velocity_setting?cycle_velocity_setting:v;playing_mode=md;last_root=r;last_type=t;
  // 60,000,000 / BPM * rate.units / 96, calculated without compiler division helpers.
  // Reduce before multiplying, max 3,000,000*384 < 2^32.
  interval_us=tempo?divide(divide(60000000u,tempo)*rates[rt].units,96):tick_us*rates[rt].units;gate_us=divide(interval_us*g,100);if(gate_us<1000)gate_us=1000;
+ cycle_meter=meter;cycle_pause=stroke_count(md)>1?multi_pause*1000u:0;stroke_stride=interval_us;
+ unsigned mt=effective_meter(md,cycle_meter),quarter=tempo?divide(60000000u,tempo):tick_us*96u;
+ cycle_bar_us=(cycle_meter||is_jazz(md))?divide(quarter*meters[mt].beats*meters[mt].unit,96):0;
  make_pitches(r,t,md,vc);step_count=0;index_step=0;unsigned n=pitch_count;
- if(!n){cycle_us=interval_us;return;}
+ if(md==44&&n){ // Walking bass uses the selected pitch classes, one octave lower where possible.
+   if(pitches[0]>=12)for(unsigned i=0;i<n;++i)pitches[i]-=12;
+ }
+ if(!n){cycle_us=cycle_bar_us?cycle_bar_us:interval_us;return;}
  switch(md){
  case 0:push((1u<<n)-1,0);break;
  case 1:asc();break;
@@ -228,8 +281,9 @@ static void make_cycle(unsigned r,unsigned v,unsigned md,unsigned t,unsigned rt,
  case 9:for(unsigned i=0;i<n;++i)one((i&1)?n-1-(i>>1):i>>1);break;
  case 10:{int l=(int)((n-1)>>1),h=l+1;one(l--);if(n&1){while(l>=0||h<(int)n){if(l>=0)one(l--);if(h<(int)n)one(h++);}}else{while(l>=0||h<(int)n){if(h<(int)n)one(h++);if(l>=0)one(l--);}}break;}
  case 11:case 12:case 23:case 31:case 32:case 33:case 34:case 35:case 36:case 37:case 38:case 39:case 40:case 41:{
-   unsigned spacing=divide(interval_us,n);if(spacing>cycle_strum*1000u)spacing=cycle_strum*1000u;if(spacing<tick_us&&tick_us*n<=interval_us)spacing=tick_us;
-   const char* pattern=strum_pattern(md);for(unsigned k=0;pattern[k];++k)for(unsigned i=0;i<n;++i)push(1u<<(pattern[k]=='U'?i:n-1-i),k*interval_us+i*spacing);break;}
+   unsigned spacing=strum_spacing(cycle_strum*1000u,tick_us);
+   stroke_stride=strum_stride(interval_us,(n-1)*spacing,cycle_pause,tick_us);
+   const char* pattern=strum_pattern(md);for(unsigned k=0;pattern[k];++k)for(unsigned i=0;i<n;++i)push(1u<<(pattern[k]=='U'?i:n-1-i),k*stroke_stride+i*spacing);break;}
  case 13:asc();break;
  case 14:desc();break;
  case 15:for(unsigned i=1;i<n;++i){one(0);one(i);}if(n==1)one(0);break;
@@ -245,21 +299,19 @@ static void make_cycle(unsigned r,unsigned v,unsigned md,unsigned t,unsigned rt,
  case 28:asc();break;
  case 29:desc();break;
  case 30:asc();break;
+ default:if(is_jazz(md)){unsigned units=rates[rt].units,bar_units=meters[mt].beats*meters[mt].unit;
+   for(unsigned k=0;k*units<bar_units&&k<step_max;++k){unsigned at=k*interval_us;if(at>=cycle_bar_us)break;unsigned mask=jazz_mask(md,k,units,n,mt,true);if(mask)push(mask,at);}
+   if(!step_count)push((1u<<n)-1,0);
+ }break;
  }
- cycle_us=is_strum(md)?stroke_count(md)*interval_us:step_count*interval_us;
+ cycle_us=is_jazz(md)?cycle_bar_us:is_strum(md)?stroke_count(md)*stroke_stride:step_count*interval_us;
  if(!defer_rhythm)apply_rhythm(md,0);
 
  
 }
-// End every string of a stroke together, before the next stroke begins.
-static unsigned stroke_end(const unsigned* offsets,unsigned i,unsigned n,unsigned count,unsigned length,unsigned total,unsigned tail){
- unsigned first=divide(i,n)*n,last=first+n-1;unsigned end=offsets[first]+length,min_end=offsets[last]+tail;
- if(end<min_end)end=min_end;
- unsigned limit=last+1<count?offsets[last+1]:total;return end>limit?limit:end;
-}
 static void fire(unsigned i,unsigned now){
- unsigned mask=steps[i].mask;unsigned deadline=epoch+steps[i].offset+gate_us;
- if(is_strum(playing_mode)){unsigned first=divide(i,pitch_count)*pitch_count,last=first+pitch_count-1;unsigned end=steps[first].offset+gate_us,min_end=steps[last].offset+1000u;if(end<min_end)end=min_end;unsigned limit=last+1<step_count?steps[last+1].offset:cycle_us;deadline=epoch+(end>limit?limit:end);}
+ unsigned mask=steps[i].mask;unsigned deadline=is_strum(playing_mode)?now+gate_us:epoch+steps[i].offset+gate_us;
+ if(is_jazz(playing_mode)&&due(deadline,epoch+cycle_us))deadline=epoch+cycle_us;
  if(playing_mode==13||playing_mode==14)deadline=epoch+steps[step_count-1].offset+gate_us;
  if(due(now,deadline))deadline=now+1000;
  int vel=(int)cycle_vel;if(i==0)vel+=(int)divide(cycle_accent*27,100);if(cycle_human){unsigned jitter=divide(cycle_human*10,100);vel+=(int)random_index(2*jitter+1)-(int)jitter;}vel=clamp(vel,1,127);
@@ -288,9 +340,9 @@ static bool begin_timed(unsigned at,unsigned rt,bool once,bool continuing=false)
  // The previous cycle already played this turnaround note. Skip it only
  // for a continuous repeat of the same voicing/mode, not for new roots.
  if(skip_first&&step_count>1){for(unsigned i=1;i<step_count;++i){steps[i-1]=steps[i];steps[i-1].offset-=interval_us;}--step_count;cycle_us-=interval_us;}
- if(!continuing)swing_phase=0;
+ if(!continuing||is_jazz(md)||(cycle_meter&&!is_strum(md)))swing_phase=0;
  apply_rhythm(md,swing_phase);
- swing_phase^=(is_strum(md)?stroke_count(md):step_count)&1u;
+ swing_phase^=(is_jazz(md)?0u:is_strum(md)?stroke_count(md):step_count)&1u;
  active=1;return true;
 }
 extern "C" void chordiator_tick(const Op1fTick* t){
@@ -302,12 +354,13 @@ extern "C" void chordiator_tick(const Op1fTick* t){
    if(rt==off_rate){sustain_chord();return;}
    all_off();active=0;sustaining=0;
  }
+ expire(now);
  if(active){
-   expire(now);
    // Do not change root or other cycle settings while a timed riff is in flight.
    while(index_step<step_count&&due(now,epoch+steps[index_step].offset)){fire(index_step,now);++index_step;}
    if(!due(now,epoch+cycle_us))return;
-   all_off();active=0;
+   if(!is_strum(playing_mode))all_off();
+   active=0;
    unsigned next=epoch+cycle_us;if(due(now,next+cycle_us))next=now;
    if(rt==off_rate){sustaining=1;sustain_chord();return;}
    if(!begin_timed(next,(unsigned)rt,once,true))return;
@@ -324,10 +377,10 @@ extern "C" int chordiator_playing(unsigned host){return host==0&&active;}
 extern "C" void chordiator_shown(unsigned where,unsigned how) OP1F_NAMED("chordiator_shown");
 extern "C" void chordiator_shown(unsigned where,unsigned how){visible=where==0&&(how&OP1F_SHOWN_UP);if(!visible){menu_open=0;menu_edit=0;}}
 extern "C" int chordiator_input(const Op1fInput* e) OP1F_NAMED("chordiator_input");
-enum Setting { SET_TEMPO, SET_GATE, SET_SWING, SET_HUMANIZE, SET_STRUM, SET_OCTAVE, SET_ACCENT, SET_VELOCITY, SET_PLAYBACK, SET_EXIT };
-static const char* const settings_names[]={"TEMPO","GATE","SWING","HUMANIZE","STRUM DELAY","OCTAVE RANGE","ACCENT","VELOCITY","PLAYBACK","EXIT"};
+enum Setting { SET_TEMPO, SET_GATE, SET_SWING, SET_HUMANIZE, SET_STRUM, SET_OCTAVE, SET_ACCENT, SET_VELOCITY, SET_PAUSE, SET_METER, SET_PLAYBACK, SET_EXIT };
+static const char* const settings_names[]={"TEMPO","GATE","SWING","HUMANIZE","STRUM DELAY","OCTAVE RANGE","ACCENT","VELOCITY","MULTI STRUM PAUSE","TIME SIGNATURE","PLAYBACK","EXIT"};
 static const unsigned menu_rows=5;
-static void adjust_setting(unsigned i,int d){switch(i){case SET_TEMPO:if(d>0)bpm=bpm?clamp(bpm+1,20,300):20;else if(d<0)bpm=bpm>20?bpm-1:0;break;case SET_GATE:gate=clamp(gate+d,1,100);break;case SET_SWING:swing=clamp(swing+d,0,50);break;case SET_HUMANIZE:humanize=clamp(humanize+d,0,100);break;case SET_STRUM:strum_delay=clamp(strum_delay+d,1,50);break;case SET_OCTAVE:octave_range=clamp(octave_range+d,1,4);break;case SET_ACCENT:accent=clamp(accent+d,0,100);break;case SET_VELOCITY:velocity_setting=clamp(velocity_setting+d,0,127);break;case SET_PLAYBACK:if(d)playback_once=d<0;break;}}
+static void adjust_setting(unsigned i,int d){switch(i){case SET_TEMPO:if(d>0)bpm=bpm?clamp(bpm+1,20,300):20;else if(d<0)bpm=bpm>20?bpm-1:0;break;case SET_GATE:gate=clamp(gate+d,1,100);break;case SET_SWING:swing=clamp(swing+d,0,50);break;case SET_HUMANIZE:humanize=clamp(humanize+d,0,100);break;case SET_STRUM:strum_delay=clamp(strum_delay+d,1,50);break;case SET_OCTAVE:octave_range=clamp(octave_range+d,1,4);break;case SET_ACCENT:accent=clamp(accent+d,0,100);break;case SET_VELOCITY:velocity_setting=clamp(velocity_setting+d,0,127);break;case SET_PAUSE:multi_pause=clamp(multi_pause+d*5,0,200);break;case SET_METER:meter=clamp(meter+d,0,meter_count-1);break;case SET_PLAYBACK:if(d)playback_once=d<0;break;}}
 static void scroll_settings(int d){menu_index=clamp((int)menu_index+d,0,SET_EXIT);if(menu_index<menu_top)menu_top=menu_index;else if(menu_index>=menu_top+menu_rows)menu_top=menu_index-menu_rows+1;}
 extern "C" int chordiator_input(const Op1fInput* e){
  if(e->bytes<40||!visible||!e->mine||e->thread!=OP1F_KEY_THREAD)return 0;
@@ -336,18 +389,18 @@ extern "C" int chordiator_input(const Op1fInput* e){
  if(e->what!=OP1F_TURN||e->key>3)return 0;
  int d=e->turn>0?1:e->turn<0?-1:0;
  if(menu_open){if(e->key==3){if(menu_edit)adjust_setting(menu_index,d);else scroll_settings(d);}return 1;}
- if(e->key==0){unsigned before_arp=arp_mode;int before_type=type;if(e->shift){if(d){arp_mode=d>0;if(!arp_mode&&mode==30)mode=29;}}else if(!arp_mode)type=clamp(type+d,0,chord_count-1);if(before_arp!=arp_mode||before_type!=type){unsigned m=op1f_mask();ui_clear_serial=serial;op1f_unmask(m);}}if(e->key==1){if(!e->shift&&d){int next=clamp(mode+d,0,mode_count-1);if(!arp_mode&&next==30)next+=d;mode=next;}}if(e->key==2){if(!e->shift)rate=clamp(rate+d,off_rate,18);}if(e->key==3){if(e->shift){if(d)set_hold(d>0);}else voicing=clamp(voicing+d,0,17);}return 1;
+ if(e->key==0){unsigned before_arp=arp_mode;int before_type=type;if(e->shift){if(d){arp_mode=d>0;if(!arp_mode&&mode==30)mode=29;}}else if(!arp_mode)type=clamp(type+d,0,chord_count-1);if(before_arp!=arp_mode||before_type!=type){unsigned m=op1f_mask();ui_clear_serial=serial;op1f_unmask(m);}}if(e->key==1){if(e->shift)adjust_setting(SET_PAUSE,d);else if(d){int next=clamp(mode+d,0,mode_count-1);if(!arp_mode&&next==30)next+=d;mode=next;}}if(e->key==2){if(e->shift)adjust_setting(SET_METER,d);else rate=clamp(rate+d,off_rate,18);}if(e->key==3){if(e->shift){if(d)set_hold(d>0);}else voicing=clamp(voicing+d,0,17);}return 1;
 }
 static const unsigned white=OP1F_COLOUR(230,230,230),grey=OP1F_COLOUR(120,130,140),blue=OP1F_COLOUR(65,180,255),green=OP1F_COLOUR(70,220,110),yellow=OP1F_COLOUR(255,215,30),red=OP1F_COLOUR(240,75,60);
 static void text(void* c,int x,int y,const char* s,unsigned color,int scale=2){op1f_paint_text(c,x,y,s,color,scale);}
-static void setting_value(char* s,unsigned i){char* p=s;switch(i){case SET_TEMPO:if(!bpm)add(p,"AUTO");else {p=num(p,bpm);add(p," BPM");}break;case SET_GATE:p=num(p,gate);add(p,"%");break;case SET_SWING:p=num(p,swing);add(p,"%");break;case SET_HUMANIZE:p=num(p,humanize);add(p,"%");break;case SET_STRUM:p=num(p,strum_delay);add(p," ms");break;case SET_OCTAVE:p=num(p,octave_range);add(p," OCT");break;case SET_ACCENT:p=num(p,accent);add(p,"%");break;case SET_VELOCITY:if(!velocity_setting)add(p,"INPUT");else num(p,velocity_setting);break;case SET_PLAYBACK:add(p,playback_once?"ONCE":"REPEAT");break;default:*s=0;}}
+static void setting_value(char* s,unsigned i){char* p=s;switch(i){case SET_TEMPO:if(!bpm)add(p,"AUTO");else {p=num(p,bpm);add(p," BPM");}break;case SET_GATE:p=num(p,gate);add(p,"%");break;case SET_SWING:p=num(p,swing);add(p,"%");break;case SET_HUMANIZE:p=num(p,humanize);add(p,"%");break;case SET_STRUM:p=num(p,strum_delay);add(p," ms");break;case SET_OCTAVE:p=num(p,octave_range);add(p," OCT");break;case SET_ACCENT:p=num(p,accent);add(p,"%");break;case SET_VELOCITY:if(!velocity_setting)add(p,"INPUT");else num(p,velocity_setting);break;case SET_PAUSE:p=num(p,multi_pause);add(p," ms");break;case SET_METER:add(p,meters[meter].name);break;case SET_PLAYBACK:add(p,playback_once?"ONCE":"REPEAT");break;default:*s=0;}}
 static void draw_settings(void* c){
  char s[32];op1f_paint_box(c,0,0,480,240,OP1F_COLOUR(18,20,23));
- if(menu_edit){text(c,12,10,"BACK",red,2);text(c,12,58,settings_names[menu_index],white,3);setting_value(s,menu_index);text(c,12,110,s,red,4);if(menu_index==SET_TEMPO&&!bpm){char h[32];char* q=add(h,"OP-1: ");q=num(q,divide(host_tempo+50u,100u));add(q," BPM");text(c,12,162,h,grey,2);}text(c,12,205,"RED TURN: CHANGE / PRESS: BACK",grey,2);return;}
- for(unsigned row=0;row<menu_rows;++row){unsigned i=menu_top+row;int y=18+row*44;bool selected=i==menu_index;if(selected)op1f_paint_box(c,5,y-8,449,38,OP1F_COLOUR(55,40,38));text(c,12,y,settings_names[i],selected?red:white,2);if(i!=SET_EXIT){setting_value(s,i);unsigned n=0;while(s[n])++n;int x=445-(int)(n*12u-2u);text(c,x,y,s,selected?red:grey,2);}}
- // Five of ten rows: fixed-size scroll thumb, no arrow buttons or division.
- op1f_paint_box(c,464,10,6,220,OP1F_COLOUR(50,53,57));
- op1f_paint_box(c,464,10+menu_top*22,6,110,grey);
+ if(menu_edit){text(c,12,10,"BACK",red,2);text(c,12,58,settings_names[menu_index],white,3);setting_value(s,menu_index);text(c,12,110,s,red,4);if(menu_index==SET_TEMPO&&!bpm){char h[32];char* q=add(h,"OP-1: ");q=num(q,divide(host_tempo+50u,100u));add(q," BPM");text(c,12,162,h,grey,2);}text(c,12,188,"RED TURN: CHANGE / PRESS: BACK",grey,2);return;}
+ for(unsigned row=0;row<menu_rows;++row){unsigned i=menu_top+row;int y=18+row*36;bool selected=i==menu_index;if(selected)op1f_paint_box(c,5,y-8,449,32,OP1F_COLOUR(55,40,38));text(c,12,y,settings_names[i],selected?red:white,2);if(i!=SET_EXIT){setting_value(s,i);unsigned n=0;while(s[n])++n;int x=445-(int)(n*12u-2u);text(c,x,y,s,selected?red:grey,2);}}
+ // Five visible rows; scroll thumb reflects the number of settings.
+ op1f_paint_box(c,464,10,6,184,OP1F_COLOUR(50,53,57));
+ unsigned thumb=divide(184u*menu_rows,SET_EXIT+1);op1f_paint_box(c,464,10+divide((184u-thumb)*menu_top,SET_EXIT+1-menu_rows),6,thumb,grey);
 }
 // SDK font: 5 pixels plus 1 pixel spacing. All UI strings remain normal-size.
 static unsigned row_chars(const char* s){unsigned n=0;while(*s++){++n;}return n;}
@@ -355,7 +408,7 @@ static unsigned text_width(const char* s,unsigned scale){unsigned n=row_chars(s)
 static unsigned row_width(unsigned n){return n?n*12u-2u:0u;}
 struct GuiFrame {
  unsigned n, notes[pitch_max], count, masks[step_max], offsets[step_max];
- unsigned total, length, elapsed, md, vc, rt, r, t;
+ unsigned total, length, elapsed, md, vc, rt, r, t, mt, bar, pause, delay, tempo, tick, gt;
  bool arp, has_note, playing, repeat, hold, off;
 };
 // Copy playback state atomically. No UI call changes the sequencer or its RNG.
@@ -367,13 +420,13 @@ static void gui_snapshot(GuiFrame& g){
  g.repeat=g.playing&&!playback_once&&!sustaining&&(held_count||(hold_enabled&&latch_valid));
  g.md=g.playing&&!sustaining?playing_mode:(unsigned)mode;
  g.vc=g.playing?last_voicing:(unsigned)voicing;
- g.r=last_root;g.n=0;g.count=0;g.total=cycle_us;g.length=gate_us;g.elapsed=tick_time-epoch;
+ g.r=last_root;g.n=0;g.count=0;g.total=cycle_us;g.length=gate_us;g.elapsed=tick_time-epoch;g.mt=meter;g.bar=cycle_meter?cycle_bar_us:0;g.gt=gate;g.pause=multi_pause;g.delay=strum_delay;g.tempo=bpm?bpm:divide(host_tempo+50u,100u);g.tick=tick_us;
  bool actual=g.has_note&&(g.playing||serial==current_serial)&&last_arp==(unsigned)g.arp&&(g.arp||last_type==g.t)&&(g.playing||last_voicing==g.vc);
  if(actual){g.n=pitch_count;for(unsigned i=0;i<g.n;++i)g.notes[i]=pitches[i];}
  else if(g.has_note){g.r=root;raw_count=capture_held(raw);if(!raw_count){raw_count=tap_count;for(unsigned i=0;i<raw_count;++i)raw[i]=tap_notes[i];}range=octave_range;preview=true;}
  if(actual&&g.playing&&!sustaining&&!g.off){g.count=step_count;for(unsigned i=0;i<g.count;++i){g.masks[i]=steps[i].mask;g.offsets[i]=steps[i].offset;}}
  op1f_unmask(m);
- if(preview)g.n=g.arp?build_arp(raw,raw_count,g.off?0:g.md,g.vc,g.notes,range):build_pitches(g.r,g.t,g.off?0:g.md,g.vc,g.notes,range);
+ if(preview){g.n=g.arp?build_arp(raw,raw_count,g.off?0:g.md,g.vc,g.notes,range):build_pitches(g.r,g.t,g.off?0:g.md,g.vc,g.notes,range);if(!g.off&&g.md==44&&g.n&&g.notes[0]>=12)for(unsigned i=0;i<g.n;++i)g.notes[i]-=12;}
 }
 static void gui_notes(void* c,const GuiFrame& g,int x,int right){
  if(x>=right)return;
@@ -400,7 +453,13 @@ static void gui_preview(GuiFrame& g){
  unsigned n=g.n,md=g.off?0:g.md,all=(1u<<n)-1;
  g.count=0;g.total=1000;g.length=700;
  unsigned idx[step_max],count=0;
- if(is_strum(md)){const char* pattern=strum_pattern(md);g.total=stroke_count(md)*1000u;for(unsigned k=0;pattern[k];++k)for(unsigned i=0;i<n;++i){g.masks[g.count]=1u<<(pattern[k]=='U'?i:n-1-i);g.offsets[g.count++]=k*1000u+divide(i*500,n);}return;}
+ if(is_strum(md)||is_jazz(md)){
+ unsigned q=divide(60000000u,g.tempo?g.tempo:120),units=rates[g.rt<19?g.rt:10].units,interval=divide(q*units,96);if(!interval)interval=1;
+ unsigned mt=effective_meter(md,g.mt);g.bar=(g.mt||is_jazz(md))?divide(q*meters[mt].beats*meters[mt].unit,96):0;
+ g.length=max_u(1000u,divide(interval*g.gt,100));
+ if(is_strum(md)){unsigned spacing=strum_spacing(g.delay*1000u,g.tick),stride=strum_stride(interval,(n-1)*spacing,stroke_count(md)>1?g.pause*1000u:0,g.tick);const char* pattern=strum_pattern(md);for(unsigned k=0;pattern[k];++k)for(unsigned i=0;i<n;++i){g.masks[g.count]=1u<<(pattern[k]=='U'?i:n-1-i);g.offsets[g.count++]=k*stride+i*spacing;}g.total=stroke_count(md)*stride;}
+ else {unsigned bu=meters[mt].beats*meters[mt].unit;g.total=g.bar;for(unsigned k=0;k*units<bu&&k<step_max;++k){unsigned at=k*interval;if(at>=g.total)break;unsigned mask=jazz_mask(md,k,units,n,mt,false);if(mask){g.masks[g.count]=mask;g.offsets[g.count++]=at;}}}
+ return; }
  if(md==0){g.count=1;g.masks[0]=all;g.offsets[0]=0;return;}
  if(md==24||md==25||md==26){unsigned upper=all&~1u;if(!upper)upper=1;g.count=md==24?2:md==25?3:4;for(unsigned i=0;i<g.count;++i){g.masks[i]=(i==0)?1u:(md==26&&i==2)?(n>1?2u:1u):upper;g.offsets[i]=i*1000;}g.total=g.count*1000;return;}
  bool down=md==2||md==4||md==6||md==12||md==14||md==17||md==29;
@@ -434,9 +493,11 @@ static void gui_pattern(void* c,GuiFrame& g){
  // Precompute note labels once per frame, never label the synthetic idle preview.
  char labels[pitch_max][8];unsigned label_width[pitch_max];
  if(g.has_note&&bar>=7)for(unsigned j=0;j<g.n;++j){note_name(labels[j],g.notes[j]);label_width[j]=text_width(labels[j],1);}
+ if(live&&g.bar){for(unsigned at=g.bar,k=0;at<g.total&&k<32;at+=g.bar,++k)op1f_paint_box(c,left+gui_x(at,g.total),top,1,h,OP1F_COLOUR(64,68,72));}
  unsigned cursor=live?gui_x(g.elapsed,g.total):0;
  for(unsigned i=0;i<g.count;++i){unsigned start=g.offsets[i],end=start+g.length;
- if(is_strum(g.md)&&!g.off)end=stroke_end(g.offsets,i,g.n,g.count,g.length,g.total,live?1000u:1u);
+ // At a repeat of the same pitch, MIDI must release the old voice before retriggering.
+ if(is_strum(g.md)&&!g.off){unsigned k=divide(i,g.n),pos=i-k*g.n,next=(k+1)*g.n;const char* pattern=strum_pattern(g.md);if(next<g.count){next+=pattern[k]==pattern[k+1]?pos:g.n-1-pos;if(next<g.count&&end>g.offsets[next])end=g.offsets[next];}}
  if(g.md==13||g.md==14)end=g.offsets[g.count-1]+g.length;
  unsigned x=gui_x(start,g.total),right=gui_x(end,g.total);if(x>=440)continue;if(right<=x)right=x+1;
  unsigned colour=live&&g.elapsed>=start&&g.elapsed<end?roll_active:roll_green;
@@ -467,7 +528,7 @@ extern "C" void chordiator_frame(const Op1fFrame* f){
  gui_hold(c,g.hold);
  gui_pattern(c,g);
  op1f_paint_box(c,12,180,456,1,OP1F_COLOUR(50,54,59));
- const char* vc=voicing_names[g.vc],*rv=g.off?"OFF":rates[g.rt].name;
+ const char* vc=voicing_names[g.vc],*rv=f->shift?meters[g.mt].name:g.off?"OFF":rates[g.rt].name;
  unsigned rx=468-text_width(rv,2),vx=12+mode_width(g.md)+18;
  // Even the longest labels fit at normal scale; keep a gap before white value.
  if(vx+text_width(vc,2)+12>rx)vx=rx-text_width(vc,2)-12;
